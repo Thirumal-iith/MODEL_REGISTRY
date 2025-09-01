@@ -1,0 +1,170 @@
+name: Register Model (All-in-One)
+description: Registers a model to the model registry from local path, URL, MinIO/S3 URI, or HuggingFace repo.
+
+inputs:
+  - {name: model_name, type: String}
+  - {name: uri_or_repo, type: String}
+  - {name: user_token, type: String}
+  - {name: author, type: String, optional: true, default: ""}
+  - {name: storage_key, type: String, optional: true, default: ""}
+  - {name: model_format, type: String, optional: true, default: ""}
+  - {name: description, type: String, optional: true, default: "No description provided"}
+  - {name: version, type: String, optional: true, default: "1"}
+  - {name: metadata, type: String, optional: true, default: "{}"}
+
+outputs:
+  - {name: model, type: String}
+  - {name: model_version, type: String}
+  - {name: model_artifacts, type: String}
+
+implementation:
+  container:
+    image: python:3.12
+    command:
+      - sh
+      - -c
+      - |
+        pip install --pre model-registry
+        python3 -u -c "$0" "$@"
+      - |
+        import argparse, os, json
+        from urllib.parse import urlparse
+        from model_registry import ModelRegistry, utils
+
+        def infer_model_format(uri):
+            ext = os.path.splitext(uri)[1].lower()
+            return {
+                ".onnx": "onnx",
+                ".pkl": "sklearn",
+                ".pt": "pytorch",
+                ".joblib": "sklearn",
+                ".h5": "keras",
+                ".sav": "sklearn"
+            }.get(ext, "unknown")
+
+        def is_huggingface_model(uri_or_repo):
+            return isinstance(uri_or_repo, str) and "/" in uri_or_repo and not uri_or_repo.startswith(("http", "s3://", "minio://", "/"))
+
+        def register_model_allinone(model_name, uri_or_repo, user_token, author, storage_key, model_format, description, version, metadata):
+            if not user_token:
+                raise ValueError("User token is required for secure connection.")
+
+            base_url = "http://model-registry-service.kubeflow.svc.cluster.local"
+            is_secure = False
+
+            print("Base URL:", base_url)
+            print("is_secure:", is_secure)
+
+            registry = ModelRegistry(base_url, 8080, user_token=user_token, author=author, is_secure=is_secure)
+            version_int = version
+
+            # Handle HuggingFace model case
+            if is_huggingface_model(uri_or_repo):
+                return registry.register_huggingface_model(
+                    model_name,
+                    repo_id=uri_or_repo,
+                    description=description,
+                    version=version_int,
+                    metadata=metadata
+                )
+
+            # Infer format if not provided
+            if not model_format:
+                model_format = infer_model_format(uri_or_repo)
+                if model_format == "unknown":
+                    raise ValueError(f"Unknown model format for URI: {uri_or_repo}")
+
+            # MinIO path handling
+            if uri_or_repo.startswith("minio://"):
+                if not storage_key:
+                    raise ValueError("Storage key required for MinIO URIs.")
+                uri_or_repo = utils.s3_uri_from(
+                    uri_or_repo.replace("minio://", ""),
+                    "models"
+                )
+
+            # S3 path handling
+            elif uri_or_repo.startswith("s3://"):
+                if not storage_key:
+                    raise ValueError("Storage key required for S3 URIs.")
+                uri_or_repo = utils.s3_uri_from(
+                    uri_or_repo.replace("s3://", ""),
+                    "models"
+                )
+
+            # Register the model
+            return registry.register_model(
+                model_name,
+                uri=uri_or_repo,
+                description=description,
+                version=version_int,
+                model_format_name=model_format,
+                model_format_version="1",
+                storage_key=storage_key,
+                metadata=metadata
+            )
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--model_name", required=True)
+        parser.add_argument("--uri_or_repo", required=True)
+        parser.add_argument("--user_token", required=True)
+        parser.add_argument("--author")
+        parser.add_argument("--storage_key")
+        parser.add_argument("--model_format")
+        parser.add_argument("--description")
+        parser.add_argument("--version")
+        parser.add_argument("--metadata")
+        parser.add_argument("--model")
+        parser.add_argument("--model_version")
+        parser.add_argument("--model_artifacts")
+        args = parser.parse_args()
+
+        try:
+            metadata = json.loads(args.metadata) if args.metadata else {}
+        except Exception:
+            metadata = {}
+
+        result = register_model_allinone(
+            args.model_name, args.uri_or_repo,
+            args.user_token, args.author, args.storage_key, args.model_format,
+            args.description, args.version, metadata
+        )
+
+        # Write outputs
+        os.makedirs(os.path.dirname(args.model), exist_ok=True)
+        with open(args.model, "w") as f:
+            json.dump({"model": getattr(result, 'name', str(result))}, f)
+
+        os.makedirs(os.path.dirname(args.model_version), exist_ok=True)
+        with open(args.model_version, "w") as f:
+            json.dump({"model_version": getattr(result, 'version', "unknown")}, f)
+
+        os.makedirs(os.path.dirname(args.model_artifacts), exist_ok=True)
+        with open(args.model_artifacts, "w") as f:
+            json.dump({"model_artifacts": getattr(result, 'artifacts', [])}, f)
+
+    args:
+      - --model_name
+      - {inputValue: model_name}
+      - --uri_or_repo
+      - {inputValue: uri_or_repo}
+      - --user_token
+      - {inputValue: user_token}
+      - --author
+      - {inputValue: author}
+      - --storage_key
+      - {inputValue: storage_key}
+      - --model_format
+      - {inputValue: model_format}
+      - --description
+      - {inputValue: description}
+      - --version
+      - {inputValue: version}
+      - --metadata
+      - {inputValue: metadata}
+      - --model
+      - {outputPath: model}
+      - --model_version
+      - {outputPath: model_version}
+      - --model_artifacts
+      - {outputPath: model_artifact}
